@@ -1,0 +1,34 @@
+@startuml C4-context-task4
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Context.puml
+
+LAYOUT_WITH_LEGEND()
+title Диаграмма контекста: доступ кол-центров к актуальным депозитным ставкам
+
+Person(client, "Клиент", "Звонит в кол-центр для уточнения условий открытия депозита")
+Person(ccBank, "Оператор КЦ банка", "Консультирует клиентов банка по депозитам (200 чел.)")
+Person(ccPartner, "Оператор партнёрского КЦ", "Консультирует клиентов по скриптам банка (100 чел.)")
+
+System(ib, "Интернет-банк", "Содержит Deposit Rates Service: кеш актуальных ставок и новый компонент SFTP-экспорта файлов для партнёрского кол-центра")
+
+System_Ext(abs, "АБС", "Источник истины по справочнику ставок. Публикует обновления в Kafka через АБС Kafka Connector (из предыдущего ADR)")
+System_Ext(ccBankSys, "Система кол-центра банка", "React + Java Spring Boot + PostgreSQL. Расширяется Kafka consumer'ом и UI отображения ставок")
+System_Ext(ccPartnerSys, "Система партнёрского кол-центра", "Внешняя система партнёра. Импортирует файлы со ставками с SFTP-сервера")
+System_Ext(sftp, "SFTP Server", "Инфраструктура файлового обмена между банком и партнёрским кол-центром")
+
+' Клиенты звонят
+Rel(client, ccBank, "Звонит для уточнения ставок", "Телефон")
+Rel(client, ccPartner, "Звонит для уточнения ставок", "Телефон")
+
+' Операторы смотрят в своих системах
+Rel(ccBank, ccBankSys, "Просматривает актуальные ставки", "Web UI")
+Rel(ccPartner, ccPartnerSys, "Просматривает актуальные ставки", "Web UI")
+
+' АБС -> Kafka -> потребители
+Rel(abs, ib, "Публикует обновления ставок", "async / Kafka (топик deposit-rates)")
+Rel(abs, ccBankSys, "Публикует обновления ставок", "async / Kafka (топик deposit-rates)")
+
+' Интернет-банк -> SFTP -> партнёр
+Rel(ib, sftp, "Выгружает файл актуальных ставок каждые 15 минут", "SFTP / SSH")
+Rel(ccPartnerSys, sftp, "Забирает файл актуальных ставок по расписанию", "SFTP / SSH")
+
+@enduml

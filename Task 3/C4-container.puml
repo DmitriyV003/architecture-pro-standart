@@ -1,0 +1,95 @@
+@startuml C4-container-deposits
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+title Диаграмма контейнеров: MVP онлайн-открытия депозитов (детализация Интернет-банка и АБС)
+
+' ================= АКТЁРЫ =================
+Person(client, "Клиент", "Физическое лицо")
+Person(frontOfficer, "Сотрудник фронт-офиса", "Отделение")
+Person(depositBo, "Бэк-офис: депозиты", "Обработка онлайн-заявок, справочник ставок")
+Person(creditBo, "Бэк-офис: кредиты", "Справочник ставок (кредитный риск)")
+Person(ccOperator, "Оператор кол-центра", "Обработка заявок с сайта")
+
+' ================= ВНЕШНИЕ СИСТЕМЫ =================
+System_Ext(site, "Сайт", "PHP + React.js. Публичный сайт банка")
+System_Ext(cc, "Система кол-центра", "React + Java Spring Boot + PostgreSQL")
+System_Ext(sms, "СМС-шлюз", "Внутренний шлюз отправки СМС")
+System_Ext(telecom, "Телеком-оператор", "Внешний оператор SMS")
+
+' ================= ИНТЕРНЕТ-БАНК =================
+System_Boundary(ib, "Интернет-банк") {
+
+  Container(monolith, "Web Application (монолит)", "ASP.NET MVC 4.5, .NET Framework 4.5", "Существующий web-UI. В MVP дорабатываются экраны депозитов (силами команды банка, без изменений ядра подрядчика). Обеспечивает аутентификацию клиента")
+
+  ContainerDb(monolithDb, "БД монолита", "MS SQL", "Существующая БД ИБ: профили клиентов, сессии, настройки")
+
+  Container(gateway, "API Gateway", "Go", "Единая точка входа в новые микросервисы. Маршрутизация, аутентификация запросов от монолита и сайта, rate limiting, TLS-терминация")
+
+  Container(depositSvc, "Deposit Application Service", "Go", "Обработка заявок на депозит: приём, валидация, идемпотентность, управление жизненным циклом, трекинг статусов")
+
+  Container(ratesSvc, "Deposit Rates Service", "Go", "Выдача актуальных и персональных ставок. Локальный кеш, синхронизируется с АБС через Kafka. Обеспечивает отклик в миллисекундах")
+
+  Container(notificationSvc, "Notification Service", "Go", "Отправка СМС-уведомлений клиентам через СМС-шлюз. Реализация силами банка (вместо доработки ядра монолита подрядчиком)")
+
+  ContainerDb(depositDb, "Deposit DB", "PostgreSQL", "Заявки на депозит, кеш общих и персональных ставок, история статусов, аудит операций")
+
+  ContainerQueue(kafka, "Kafka Cluster", "Apache Kafka", "Асинхронная интеграция ИБ↔АБС. Топики: deposit-applications, deposit-application-status, deposit-rates, notifications")
+}
+
+' ================= АБС =================
+System_Boundary(abs, "АБС") {
+
+  Container(desktopClient, "Delphi Client", "Delphi", "Существующий desktop-клиент АБС. В MVP добавляются экраны: справочник ставок (с разделением доступа депозитов и кредитов), обработка онлайн-заявок на депозит")
+
+  ContainerDb(oracleDb, "Oracle DB + PL/SQL", "Oracle, PL/SQL", "Основная БД АБС. В MVP: таблицы справочника ставок, таблица онлайн-заявок, PL/SQL-процедуры управления ставками и обработки заявок")
+
+  Container(absConnector, "АБС Kafka Connector", "Go", "Интеграционный сервис. Читает онлайн-заявки из Kafka и пишет в Oracle. Публикует изменения ставок и статусов заявок из Oracle в Kafka (change data capture / периодический polling)")
+}
+
+' ================= СВЯЗИ =================
+
+' --- Клиентские взаимодействия ---
+Rel(client, site, "Просматривает ставки, подаёт заявку (новый)", "HTTPS/TLS")
+Rel(client, monolith, "Аутентифицируется, просматривает ставки, подаёт заявку на депозит, подтверждает СМС-кодом", "HTTPS/TLS")
+Rel_L(telecom, client, "Отправляет СМС", "SMS")
+
+' --- Flows от сайта ---
+Rel(site, gateway, "Получает актуальные ставки (публичный endpoint)", "HTTPS/REST")
+Rel(site, cc, "Создаёт обращение по заявке нового клиента", "HTTPS/REST")
+
+' --- Внутренние связи ИБ ---
+Rel(monolith, monolithDb, "Читает/пишет данные клиента, сессии", "SQL")
+Rel(monolith, gateway, "Делегирует операции с депозитами новым сервисам", "HTTPS/REST")
+
+Rel(gateway, depositSvc, "Маршрутизирует операции по заявкам", "HTTPS/REST")
+Rel(gateway, ratesSvc, "Маршрутизирует запросы на ставки", "HTTPS/REST")
+
+Rel(depositSvc, depositDb, "Сохраняет заявки, их статусы, аудит", "SQL")
+Rel(ratesSvc, depositDb, "Читает кеш общих и персональных ставок", "SQL")
+
+' --- Kafka: ИБ side ---
+Rel(depositSvc, kafka, "Публикует новые заявки (deposit-applications)", "Kafka")
+Rel(kafka, depositSvc, "Доставляет обновления статусов (deposit-application-status)", "Kafka")
+Rel(kafka, ratesSvc, "Доставляет обновления ставок (deposit-rates)", "Kafka")
+
+' --- Notification flow ---
+Rel(depositSvc, notificationSvc, "Инициирует отправку СМС по событиям заявки", "HTTPS/REST")
+Rel(notificationSvc, sms, "Вызывает API СМС-шлюза", "HTTPS/REST")
+Rel(sms, telecom, "Передаёт СМС", "SMPP")
+
+' --- Kafka: АБС side ---
+Rel(kafka, absConnector, "Доставляет онлайн-заявки", "Kafka")
+Rel(absConnector, kafka, "Публикует обновления статусов и ставок", "Kafka")
+Rel(absConnector, oracleDb, "Читает/пишет заявки, ставки, статусы", "Oracle Call Interface")
+
+' --- АБС internal ---
+Rel(frontOfficer, desktopClient, "Работает с заявками клиента в отделении")
+Rel(depositBo, desktopClient, "Обрабатывает онлайн-заявки, ведёт ставки")
+Rel(creditBo, desktopClient, "Ведёт справочник ставок (кредитный риск)")
+Rel(desktopClient, oracleDb, "CRUD через PL/SQL", "Oracle SQL*Net")
+
+' --- Оператор КЦ ---
+Rel(ccOperator, cc, "Обрабатывает заявки от новых клиентов", "Web UI")
+
+@enduml

@@ -1,0 +1,81 @@
+@startuml C4-component-task5
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Component.puml
+
+LAYOUT_WITH_LEGEND()
+title Диаграмма компонентов: Credit Application Service и Pre-approval Service
+
+' ================= ВНЕШНИЕ КОНТЕЙНЕРЫ / СИСТЕМЫ =================
+Container_Ext(gateway, "API Gateway", "Go", "Маршрутизирует запросы от монолита ИБ и сайта к новым сервисам")
+ContainerQueue_Ext(kafka, "Kafka Cluster", "Apache Kafka", "Топики: credit-applications-online, credit-application-status, credit-scoring-results, credit-products")
+ContainerDb_Ext(creditDb, "Credit Applications DB", "PostgreSQL", "Кредитные заявки, статусы, аудит, pre-approvals, TTL")
+Container_Ext(notification, "Notification Service", "Go", "СМС-сервис из ADR Task 3 — расширен шаблонами уведомлений по кредитам")
+Container_Ext(creditProducts, "Credit Products Service", "Go", "Кеш каталога кредитных продуктов. Обновляется из Кредитного конвейера через топик credit-products. Параллельная структура с Deposit Rates Service")
+System_Ext(conveyor, "Кредитный конвейер", "Camunda BPM + Java + Oracle", "Расширен онлайн-интеграцией: Kafka consumer для новых заявок, publisher статусов, результатов скоринга и каталога продуктов")
+
+' ================= CREDIT APPLICATION SERVICE =================
+Container_Boundary(cas, "Credit Application Service (Go)") {
+
+  Component(apiCtrl, "Credit Application API Controller", "Go", "REST: POST /applications, GET /applications/{id}, GET /applications/{id}/status. Принимает запросы от ИБ и сайта через API Gateway")
+
+  Component(validator, "Request Validator", "Go", "Валидация обязательных полей (ФИО, паспорт, сумма, срок), проверка Idempotency-Key заголовка для защиты от дубликатов")
+
+  Component(productsClient, "Credit Products Client", "Go", "Получает условия продуктов из Credit Products Service для валидации параметров заявки и обогащения")
+
+  Component(preApprovalClient, "Pre-approval Client", "Go", "Получает актуальные pre-approvals клиента у Pre-approval Service для отображения в UI и упрощённой обработки")
+
+  Component(stateMgr, "Application State Manager", "Go", "Машина состояний заявки: created → submitted → scoring → decided → funded / rejected. Управляет переходами, публикует события")
+
+  Component(appRepo, "Application Repository", "Go", "Персистит заявки, статусы и историю переходов в Credit Applications DB")
+
+  Component(publisher, "Credit Application Publisher", "Go", "Публикует submit-события в Kafka (credit-applications-online). Ключевое: заявка идёт напрямую в Кредитный конвейер МИНУЯ АБС batch")
+
+  Component(statusConsumer, "Credit Status Consumer", "Go", "Подписан на credit-application-status. Применяет обновления статуса от Кредитного конвейера через State Manager")
+
+  Component(notifier, "Notification Dispatcher", "Go", "Вызывает Notification Service при ключевых переходах: подача принята, скоринг завершён, решение вынесено, приглашение в отделение")
+
+  Component(auditLogger, "Audit Logger", "Go", "Пишет аудит всех операций с заявками и событий в Credit Applications DB для разбора инцидентов и претензий клиентов")
+}
+
+' ================= PRE-APPROVAL SERVICE =================
+Container_Boundary(pas, "Pre-approval Service (Go)") {
+
+  Component(paApi, "Pre-approval API", "Go", "REST: GET /pre-approvals/{clientId}. Возвращает актуальные неистёкшие предодобренные предложения клиента")
+
+  Component(scoringConsumer, "Scoring Results Consumer", "Go", "Подписан на credit-scoring-results. При поступлении результата (побочный эффект обработки других заявок) — upsert в Pre-approval Store. НЕ нагружает Систему скоринга предрасчётами")
+
+  Component(paStore, "Pre-approval Store Manager", "Go", "CRUD в таблице pre_approvals в Credit Applications DB. Поля: clientId, productId, approvedAmount, rate, scoringDate, validUntil")
+
+  Component(ttlCleaner, "TTL Cleaner", "Go", "Scheduled job: каждый час удаляет истёкшие pre-approvals (validUntil &lt; now). Типичная валидность — 30 дней")
+}
+
+' ================= СВЯЗИ: Credit Application Service =================
+Rel(gateway, apiCtrl, "HTTPS/REST запросы от монолита ИБ и сайта", "HTTPS")
+Rel(apiCtrl, validator, "Валидация входящих данных", "method call")
+Rel(apiCtrl, productsClient, "Проверяет продукт и параметры", "method call")
+Rel(productsClient, creditProducts, "GET /products/{id}", "HTTPS/REST")
+Rel(apiCtrl, preApprovalClient, "Ищет pre-approval для клиента", "method call")
+Rel(preApprovalClient, paApi, "GET /pre-approvals/{clientId}", "HTTPS/REST")
+Rel(apiCtrl, stateMgr, "Передаёт заявку в state machine", "method call")
+Rel(stateMgr, appRepo, "Сохраняет/обновляет заявку", "method call")
+Rel(appRepo, creditDb, "CRUD", "SQL")
+Rel(stateMgr, publisher, "Публикует submit-событие", "method call")
+Rel(publisher, kafka, "Публикует в credit-applications-online", "Kafka")
+Rel(kafka, statusConsumer, "Доставляет обновления статусов (credit-application-status)", "Kafka")
+Rel(statusConsumer, stateMgr, "Применяет обновление состояния", "method call")
+Rel(stateMgr, notifier, "Триггерит СМС на переходах", "method call")
+Rel(notifier, notification, "Запрашивает отправку СМС", "HTTPS/REST")
+Rel(stateMgr, auditLogger, "Логирует все переходы", "method call")
+Rel(auditLogger, creditDb, "Пишет аудит", "SQL")
+
+' ================= СВЯЗИ: Pre-approval Service =================
+Rel(paApi, paStore, "Читает актуальные pre-approvals", "method call")
+Rel(kafka, scoringConsumer, "Доставляет результаты скоринга (credit-scoring-results)", "Kafka")
+Rel(scoringConsumer, paStore, "Upsert pre-approval при получении результата", "method call")
+Rel(paStore, creditDb, "CRUD", "SQL")
+Rel(ttlCleaner, paStore, "Удаляет истёкшие записи по расписанию", "scheduled")
+
+' ================= СВЯЗИ: Кредитный конвейер =================
+Rel(kafka, conveyor, "Доставляет онлайн-заявки (новый Kafka consumer в Кредитном конвейере)", "Kafka")
+Rel(conveyor, kafka, "Публикует статусы заявок и результаты скоринга, каталог продуктов", "Kafka")
+
+@enduml
