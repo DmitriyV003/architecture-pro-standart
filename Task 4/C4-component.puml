@@ -1,0 +1,62 @@
+@startuml C4-component-task4
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Component.puml
+
+LAYOUT_WITH_LEGEND()
+title Диаграмма компонентов: Deposit Rates Service с поддержкой интеграции кол-центров
+
+' ================= ВНЕШНИЕ КОНТЕЙНЕРЫ / СИСТЕМЫ =================
+ContainerQueue_Ext(kafka, "Kafka Cluster", "Apache Kafka", "Топик deposit-rates — источник обновлений справочника ставок от АБС")
+ContainerDb_Ext(depositDb, "Deposit DB", "PostgreSQL", "Кеш ставок (общих и персональных), аудит операций экспорта")
+Container_Ext(gateway, "API Gateway", "Go", "Маршрутизирует клиентские запросы от монолита ИБ и сайта")
+System_Ext(sftp, "SFTP Server", "SFTP / SSH", "Сервер для файлового обмена с партнёрским кол-центром")
+System_Ext(ccBankSys, "Система кол-центра банка", "Java / Spring Boot", "Потребляет обновления ставок из Kafka напрямую (новый Kafka consumer в их коде)")
+
+' ================= КОМПОНЕНТЫ DEPOSIT RATES SERVICE =================
+Container_Boundary(drs, "Deposit Rates Service (Go)") {
+
+  Component(kafkaConsumer, "Rates Kafka Consumer", "Go", "Подписан на топик deposit-rates. При получении события обновляет локальный кеш через Cache Manager")
+
+  Component(cacheManager, "Rates Cache Manager", "Go", "Управляет кешем общих и персональных ставок. Единая точка чтения/записи ставок")
+
+  Component(personalCalc, "Personal Rates Calculator", "Go", "Вычисляет персональные ставки для идентифицированных клиентов ИБ на основе общих ставок и данных клиента")
+
+  Component(restApi, "Rates REST API Controller", "Go", "REST endpoints для получения общих и персональных ставок (используется ИБ и сайтом через API Gateway)")
+
+  Component(exportScheduler, "SFTP Export Scheduler", "Go", "НОВОЕ. Планировщик: запускает задачу экспорта файла со ставками каждые 15 минут. При падении задачи — retry с экспоненциальной задержкой")
+
+  Component(fileFormatter, "Rates File Formatter", "Go", "НОВОЕ. Формирует CSV-файл с актуальными ставками в формате, согласованном с партнёрским кол-центром (версионируемая схема)")
+
+  Component(sftpClient, "SFTP Client", "Go", "НОВОЕ. Устанавливает соединение с SFTP-сервером и загружает файл. Обеспечивает SSH-шифрование, atomic upload (через .tmp → rename), проверку контрольной суммы")
+
+  Component(exportAudit, "Export Audit Logger", "Go", "НОВОЕ. Логирует все попытки и результаты экспорта: timestamp, hash файла, статус, ошибки. Пишет в Deposit DB для последующего мониторинга и расследования инцидентов")
+
+  Component(configProvider, "Config Provider", "Go", "Поставляет конфигурацию: расписание экспорта, SFTP endpoint, credentials (из secret vault), формат файла")
+}
+
+' ================= СВЯЗИ =================
+
+' --- Чтение и обновление кеша (существующий поток) ---
+Rel(kafka, kafkaConsumer, "Доставляет события обновления ставок", "Kafka protocol")
+Rel(kafkaConsumer, cacheManager, "Вызывает обновление кеша", "method call")
+Rel(cacheManager, depositDb, "CRUD операций со ставками", "SQL")
+
+' --- REST API для ИБ и сайта (существующий поток) ---
+Rel(gateway, restApi, "HTTP-запросы на получение ставок", "HTTPS/REST")
+Rel(restApi, cacheManager, "Запрашивает актуальные ставки из кеша", "method call")
+Rel(restApi, personalCalc, "Запрашивает персональные ставки для клиента", "method call")
+Rel(personalCalc, cacheManager, "Получает базовые ставки для расчёта", "method call")
+
+' --- НОВЫЙ поток: SFTP экспорт для партнёрского КЦ ---
+Rel(exportScheduler, cacheManager, "Запрашивает текущий снимок ставок", "method call")
+Rel(exportScheduler, fileFormatter, "Инициирует формирование файла", "method call")
+Rel(fileFormatter, sftpClient, "Передаёт готовый файл для загрузки", "method call")
+Rel(sftpClient, sftp, "Загружает файл актуальных ставок", "SFTP / SSH")
+Rel(exportScheduler, exportAudit, "Логирует попытку и результат", "method call")
+Rel(exportAudit, depositDb, "Пишет аудит-лог экспорта", "SQL")
+Rel(configProvider, exportScheduler, "Конфигурация расписания и SFTP", "config")
+Rel(configProvider, sftpClient, "Конфигурация credentials SFTP", "config")
+
+' --- НОВЫЙ поток: банковский КЦ консюмит Kafka напрямую ---
+Rel(kafka, ccBankSys, "Доставляет обновления ставок в Систему КЦ банка", "Kafka protocol")
+
+@enduml
